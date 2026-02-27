@@ -1,0 +1,33 @@
+import pandas as pd
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+INP = HERE / "mutants_ranked.csv"   # nếu mutants_ranked.csv cùng folder với select_candidates
+# hoặc nếu mutants_ranked.csv nằm ngay trong Global model (cùng folder) thì dòng trên đúng luôn
+OUT = "candidates_top.csv"
+
+df = pd.read_csv(INP)
+
+# chỉ lấy mutant cải thiện so với seed
+df = df[df["delta_pred_y"] > 0].copy()
+
+# bỏ trùng mutant sequence
+df = df.sort_values("delta_pred_y", ascending=False).drop_duplicates("seq")
+
+# top 20 toàn cục
+top_global = df.head(20)
+
+# top 10 mỗi seed
+top_per_seed = (
+    df.sort_values(["seed_rank", "delta_pred_y"], ascending=[True, False])
+      .groupby("seed_rank", as_index=False)
+      .head(10)
+)
+
+cand = pd.concat([top_global, top_per_seed], ignore_index=True).drop_duplicates("seq")
+
+keep = ["seed_rank","pos","from","to","delta_pred_y","pred_y","pred_Kd_nM","mfe","gc","len","seq","seed_seq"]
+cand = cand[keep].sort_values(["seed_rank","delta_pred_y"], ascending=[True, False])
+
+cand.to_csv(OUT, index=False)
+print("Saved:", OUT, "rows =", len(cand))
