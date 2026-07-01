@@ -1,0 +1,15 @@
+APTAMER INFECTIOUS DISEASE REPORT
+==================================================
+
+Input aptamers: 21
+Top disease: Hepatitis B
+Top target: HBsAg
+
+Mutants retained: 54
+
+Best candidate:
+Sequence: GAUUGGUGUGGUUGG
+pred_y: 10.0155
+pred_Kd_nM: 0.0965
+Disease: COVID-19
+Target: SARS-CoV-2 Spike RBD

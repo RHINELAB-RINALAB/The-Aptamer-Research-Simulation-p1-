@@ -2,16 +2,20 @@ import re
 import subprocess
 import numpy as np
 import pandas as pd
+from pathlib import Path
 
 from sklearn.pipeline import Pipeline
 from sklearn.compose import ColumnTransformer
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import Ridge
-from pathlib import Path
 
 # ================== CONFIG ==================
-INPUT_RANKED = r"C:\Users\Admin\Desktop\khóa luận\Target-specific\ranked_thrombin_aptamers.csv"   # file output từ step_target (B)
+ROOT = Path(__file__).resolve().parents[1]  # thư mục "khóa luận"
+
+INPUT_RANKED = ROOT / "outputs" / "target" / "ranked_thrombin_aptamers.csv"
+OUT_MUT = ROOT / "outputs" / "design" / "mutants_ranked.csv"
+
 TOP_N_SEEDS = 3
 DISTRO = "Ubuntu"
 TIMEOUT = 20
@@ -27,16 +31,13 @@ def gc_content(seq: str) -> float:
 
 
 def run_rnafold_mfe(seq_u: str, distro: str = DISTRO) -> float:
-    """
-    Run RNAfold inside WSL and return MFE (kcal/mol).
-    seq_u: RNA sequence containing A/C/G/U
-    """
+    """Run RNAfold inside WSL and return MFE (kcal/mol). seq_u must be RNA (A/C/G/U)."""
     cmd = f'printf "{seq_u}\\n" | RNAfold --noPS'
     try:
         out = subprocess.check_output(
             ["wsl", "-d", distro, "-u", "root", "bash", "-lc", cmd],
             text=True,
-            timeout=TIMEOUT
+            timeout=TIMEOUT,
         )
     except Exception:
         return float("nan")
@@ -52,10 +53,7 @@ def run_rnafold_mfe(seq_u: str, distro: str = DISTRO) -> float:
 
 
 def gen_single_mutants(seq: str):
-    """
-    Generate all single-point mutants for RNA seq (A/C/G/U).
-    Yield: (pos_1based, from_base, to_base, mutated_seq)
-    """
+    """Generate all single-point mutants for RNA seq (A/C/G/U)."""
     bases = ["A", "C", "G", "U"]
     seq = seq.upper()
     for i, b in enumerate(seq):
@@ -65,7 +63,7 @@ def gen_single_mutants(seq: str):
             if nb == b:
                 continue
             mut = seq[:i] + nb + seq[i + 1 :]
-            yield (i + 1, b, nb, mut)
+            yield (i + 1, b, nb, mut)  # pos_1based, from, to, seq
 
 
 def ensure_required_cols(df: pd.DataFrame):
@@ -79,10 +77,7 @@ def ensure_required_cols(df: pd.DataFrame):
 
 
 def train_scoring_model(df: pd.DataFrame) -> Pipeline:
-    """
-    Train the same type of model as in B on full data (for scoring mutants).
-    Features: TFIDF(seq) + scaled numeric(len,gc,mfe) -> Ridge
-    """
+    """Train TFIDF(seq)+numeric(len,gc,mfe) -> Ridge on full data for scoring mutants."""
     pre = ColumnTransformer(
         transformers=[
             ("seq", TfidfVectorizer(analyzer="char", ngram_range=NGRAM), "seq"),
@@ -96,6 +91,9 @@ def train_scoring_model(df: pd.DataFrame) -> Pipeline:
 
 
 def main():
+    if not INPUT_RANKED.exists():
+        raise SystemExit(f"Không thấy file input: {INPUT_RANKED}")
+
     df = pd.read_csv(INPUT_RANKED)
     df.columns = df.columns.str.strip()
     ensure_required_cols(df)
@@ -106,13 +104,11 @@ def main():
     # Train scoring model on full thrombin subset
     model = train_scoring_model(df)
 
-    # Pick TOP 3 seeds by pred_y if exists, else by y
+    # Pick TOP seeds
     if "pred_y" in df.columns:
         seeds_df = df.sort_values("pred_y", ascending=False).head(TOP_N_SEEDS).copy()
-        seed_score_col = "pred_y"
     else:
         seeds_df = df.sort_values("y", ascending=False).head(TOP_N_SEEDS).copy()
-        seed_score_col = "y"
 
     seeds = seeds_df["seq"].tolist()
 
@@ -128,18 +124,19 @@ def main():
     mfe_cache = {}
 
     for seed_rank, seed in enumerate(seeds, 1):
-        seed_feat = {
+        # compute seed mfe (cache) and seed_pred_y
+        if seed not in mfe_cache:
+            mfe_cache[seed] = run_rnafold_mfe(seed)
+
+        seed_feat = pd.DataFrame([{
             "seq": seed,
             "len": len(seed),
             "gc": gc_content(seed),
-            "mfe": mfe_cache.get(seed, np.nan),
-            "y": float(seeds_df.iloc[seed_rank-1]["y"]),
-        }
-        if np.isnan(seed_feat["mfe"]):
-            mfe_cache[seed] = run_rnafold_mfe(seed)
-            seed_feat["mfe"] = mfe_cache[seed]
+            "mfe": mfe_cache[seed],
+            "y": float(seeds_df.iloc[seed_rank - 1]["y"]),
+        }])
 
-        seed_pred_y = float(model.predict(pd.DataFrame([seed_feat]))[0])
+        seed_pred_y = float(model.predict(seed_feat)[0])
 
         count = 0
         for pos, frm, to, mut in gen_single_mutants(seed):
@@ -154,20 +151,18 @@ def main():
             if np.isnan(mfe):
                 continue
 
-            rows.append(
-                {
-                    "seed_rank": seed_rank,
-                    "seed_seq": seed,
-                    "seed_pred_y": seed_pred_y,
-                    "pos": pos,
-                    "from": frm,
-                    "to": to,
-                    "seq": mut,
-                    "len": len(mut),
-                    "gc": gc_content(mut),
-                    "mfe": mfe,
-                }
-            )
+            rows.append({
+                "seed_rank": seed_rank,
+                "seed_seq": seed,
+                "seed_pred_y": seed_pred_y,
+                "pos": pos,
+                "from": frm,
+                "to": to,
+                "seq": mut,
+                "len": len(mut),
+                "gc": gc_content(mut),
+                "mfe": mfe,
+            })
 
     mut_df = pd.DataFrame(rows)
     if len(mut_df) == 0:
@@ -176,21 +171,21 @@ def main():
     # Predict scores for mutants
     mut_df["pred_y"] = model.predict(mut_df)
     mut_df["delta_pred_y"] = mut_df["pred_y"] - mut_df["seed_pred_y"]
-
-    # Convert pred_y back to Kd_nM for interpretability:
-    # y = -log10(Kd_M) => Kd_M = 10^{-y} => Kd_nM = 1e9 * 10^{-y}
     mut_df["pred_Kd_nM"] = 1e9 * (10 ** (-mut_df["pred_y"]))
 
+    # Save
+    OUT_MUT.parent.mkdir(parents=True, exist_ok=True)
     mut_df = mut_df.sort_values(["seed_rank", "pred_y"], ascending=[True, False])
-    mut_df.to_csv("mutants_ranked.csv", index=False)
-    print("Saved mutants_ranked.csv")
+    mut_df.to_csv(OUT_MUT, index=False)
+    print("Saved", OUT_MUT)
 
-    # Show top 5 mutants per seed
+    # Print top 5 mutants per seed
     print("\nTop mutants per seed (first 5 each):")
     for sr in range(1, TOP_N_SEEDS + 1):
         topk = mut_df[mut_df["seed_rank"] == sr].head(5)
         print(f"\nSeed #{sr}:")
-        print(topk[["pos", "from", "to", "delta_pred_y", "pred_y", "pred_Kd_nM"]].to_string(index=False))
+        cols = ["pos", "from", "to", "delta_pred_y", "pred_y", "pred_Kd_nM"]
+        print(topk[cols].to_string(index=False))
 
 
 if __name__ == "__main__":

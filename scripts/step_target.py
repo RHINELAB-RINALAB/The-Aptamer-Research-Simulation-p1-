@@ -2,6 +2,8 @@ import re
 import subprocess
 import numpy as np
 import pandas as pd
+import matplotlib.pyplot as plt
+from pathlib import Path
 
 from sklearn.model_selection import GroupShuffleSplit
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -13,12 +15,22 @@ from sklearn.linear_model import Ridge
 from sklearn.metrics import mean_squared_error, r2_score
 
 # ================== CONFIG ==================
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+ROOT = SCRIPT_DIR.parent if SCRIPT_DIR.name.lower() == "scripts" else SCRIPT_DIR
+
 CSV_URL = "https://docs.google.com/spreadsheets/d/1Qf31SPcNKxhJ8e9TlmBsPlm-5XmoJc_mGL6AVN2FU2g/gviz/tq?tqx=out:csv&gid=1400943519"
 
-TARGET_QUERY = "thrombin"   
-DISTRO = "Ubuntu"          
+TARGET_QUERY = "thrombin"
+DISTRO = "Ubuntu"
 KMAX = 40
-TIMEOUT = 20                # timeout RNAfold mỗi sequence (giây)
+TIMEOUT = 20
+
+TARGET_OUT_DIR = ROOT / "outputs" / "target"
+FIGURE_OUT_DIR = ROOT / "outputs" / "figures"
+
+TARGET_OUT_DIR.mkdir(parents=True, exist_ok=True)
+FIGURE_OUT_DIR.mkdir(parents=True, exist_ok=True)
 # ===========================================
 
 
@@ -31,6 +43,143 @@ def find_col(cols, keywords):
             if kw in c:
                 return cols[i]
     return None
+
+
+
+def create_figure_2_1():
+    """
+    Đọc database.csv, tính Kd trung bình theo Target và lưu Hình 2.1.
+    """
+    database_candidates = [
+        ROOT / "database.csv",
+        ROOT / "data" / "database.csv",
+    ]
+    database_path = next(
+        (path for path in database_candidates if path.exists()),
+        None,
+    )
+
+    if database_path is None:
+        raise FileNotFoundError(
+            "Không tìm thấy database.csv. Hãy đặt file tại một trong hai vị trí:\n"
+            f"  - {ROOT / 'database.csv'}\n"
+            f"  - {ROOT / 'data' / 'database.csv'}"
+        )
+
+    database = pd.read_csv(database_path)
+    database.columns = database.columns.map(lambda value: str(value).strip())
+
+    target_column = find_col(database.columns, ["target"])
+    kd_column = find_col(
+        database.columns,
+        ["kd (nm)", "kd_nm", "kd nm", "kd"],
+    )
+
+    if target_column is None or kd_column is None:
+        raise ValueError(
+            "database.csv phải có cột Target và Kd (nM). "
+            f"Các cột hiện có: {list(database.columns)}"
+        )
+
+    database[target_column] = (
+        database[target_column].astype(str).str.strip()
+    )
+    database[kd_column] = database[kd_column].apply(parse_number)
+
+    database = database.replace([np.inf, -np.inf], np.nan)
+    database = database.dropna(
+        subset=[target_column, kd_column]
+    ).copy()
+    database = database[database[kd_column] > 0].copy()
+
+    if database.empty:
+        raise ValueError(
+            "Không còn dữ liệu Target/Kd hợp lệ để tạo Hình 2.1."
+        )
+
+    summary = (
+        database.groupby(target_column, as_index=False)[kd_column]
+        .mean()
+        .rename(
+            columns={
+                target_column: "Target",
+                kd_column: "Kd trung bình (nM)",
+            }
+        )
+    )
+
+   
+    preferred_order = [
+        "Dengue NS1",
+        "Influenza HA",
+        "SARS-CoV-2 N protein",
+        "Salmonella OmpD",
+        "Zika NS1",
+    ]
+    order_map = {
+        target: index
+        for index, target in enumerate(preferred_order)
+    }
+    summary["_order"] = (
+        summary["Target"].map(order_map).fillna(len(order_map))
+    )
+    summary = (
+        summary.sort_values(["_order", "Target"])
+        .drop(columns="_order")
+        .reset_index(drop=True)
+    )
+
+    summary_path = (
+        FIGURE_OUT_DIR
+        / "kd_trung_binh_theo_target.csv"
+    )
+    figure_path = (
+        FIGURE_OUT_DIR
+        / "kd_trung_binh_theo_target.png"
+    )
+
+    summary.to_csv(
+        summary_path,
+        index=False,
+        encoding="utf-8-sig",
+    )
+
+    fig, ax = plt.subplots(figsize=(9, 5.5))
+    bars = ax.bar(
+        summary["Target"],
+        summary["Kd trung bình (nM)"],
+    )
+
+    ax.set_title("Kd trung bình theo target trong database.csv")
+    ax.set_xlabel("Target")
+    ax.set_ylabel("Kd trung bình (nM)")
+    ax.tick_params(axis="x", rotation=20)
+
+    for bar, value in zip(
+        bars,
+        summary["Kd trung bình (nM)"],
+    ):
+        ax.text(
+            bar.get_x() + bar.get_width() / 2,
+            bar.get_height(),
+            f"{value:.1f}",
+            ha="center",
+            va="bottom",
+        )
+
+    fig.tight_layout()
+    fig.savefig(
+        figure_path,
+        dpi=300,
+        bbox_inches="tight",
+    )
+    plt.close(fig)
+
+    print("[Hình 2.1] Đã tạo thành công")
+    print("  Ảnh:", figure_path)
+    print("  Bảng:", summary_path)
+    print(summary.to_string(index=False))
+
 
 
 def clean_seq(s: str) -> str:
@@ -85,15 +234,18 @@ def run_rnafold_mfe(seq: str, distro: str = DISTRO) -> float:
     return float(m.group(1)) if m else float("nan")
 
 
+# ========== 0) Tạo Hình 2.1 từ database.csv ==========
+create_figure_2_1()
+
 # ========== 1) Load ==========
-# engine="python" giúp chịu lỗi delimiter tốt hơn
+# engine giúp chịu lỗi delimiter tốt hơn
 df0 = pd.read_csv(CSV_URL, engine="python")
 df0.columns = df0.columns.map(lambda x: str(x).strip())
 
 print("Loaded shape:", df0.shape)
 print("Columns:", list(df0.columns)[:30])
 
-# Tự bắt cột (tên có thể khác nhau chút)
+# Tự bắt cột 
 col_target = find_col(df0.columns, ["target"])
 col_seq = find_col(df0.columns, ["aptamer sequence", "sequence"])
 col_kd = find_col(df0.columns, ["kd (nm)", "kd_nM", "kd"])
@@ -183,7 +335,6 @@ r2 = r2_score(test["y"], pred)
 print(f"[TARGET={TARGET_QUERY}] n_train={len(train)} n_test={len(test)} clusters={k}")
 print(f"RMSE={rmse:.4f}  R2={r2:.4f}")
 
-import matplotlib.pyplot as plt
 
 plt.figure(figsize=(6,6))
 plt.scatter(test["y"], pred)
@@ -193,12 +344,16 @@ plt.title(f"Scatter plot - {TARGET_QUERY}")
 plt.plot([test["y"].min(), test["y"].max()],
          [test["y"].min(), test["y"].max()],
          linestyle="--")  # đường y=x
-plt.show()
+plt.tight_layout()
+scatter_path = TARGET_OUT_DIR / "scatter_thrombin_test.png"
+plt.savefig(scatter_path, dpi=300, bbox_inches="tight")
+plt.close()
+print("Saved", scatter_path)
 
 # ========== 7) Save ranking ==========
 df["pred_y"] = model.predict(df)
-df["pred_Kd_nM"] = 1e9 * (10 ** (-df["pred_y"]))  # đổi sang Kd nM cho dễ nhìn
+df["pred_Kd_nM"] = 1e9 * (10 ** (-df["pred_y"]))  # đổi sang Kd nM 
 
-out_csv = f"ranked_{TARGET_QUERY}_aptamers.csv".replace(" ", "_")
-df.sort_values("pred_y", ascending=False).to_csv(out_csv, index=False)
+out_csv = TARGET_OUT_DIR / "ranked_thrombin_aptamers.csv"
+df.to_csv(out_csv, index=False)
 print("Saved", out_csv)

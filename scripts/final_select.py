@@ -1,25 +1,24 @@
-import os
 import re
 import numpy as np
 import pandas as pd
+from pathlib import Path
 
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.cluster import KMeans
 
-# ===== CONFIG =====
-IN_CSV = "candidates_top.csv"          # file vừa tạo
-OUT_CSV = "candidates_final.csv"       # file chốt top cuối
-OUT_FASTA = "candidates_final.fasta"   # để đem đi dùng/ghi báo cáo
-FINAL_N = 12                           # chốt 10-15
+ROOT = Path(__file__).resolve().parents[1]  # thư mục khóa luận
+
+IN_CSV = ROOT / "outputs" / "design" / "candidates_top.csv"
+OUT_CSV = ROOT / "outputs" / "design" / "candidates_final.csv"
+OUT_FASTA = ROOT / "outputs" / "design" / "candidates_final.fasta"
+
+FINAL_N = 12
 NGRAM = (3, 6)
-K_DIVERSITY = 8                        # số cụm để lấy đa dạng (6-10 ok)
-# ==================
+K_DIVERSITY = 8
 
 def norm_seq(s: str) -> str:
     s = str(s).upper().strip()
-    # giữ ACGTU thôi (bỏ 5', dấu cách, ký tự lạ)
     s = re.sub(r"[^ACGTU]", "", s)
-    # thống nhất RNA alphabet
     s = s.replace("T", "U")
     return s
 
@@ -31,18 +30,14 @@ def pick_col(df, candidates):
     return None
 
 def main():
-    if not os.path.exists(IN_CSV):
-        raise SystemExit(f"Không thấy {IN_CSV}. Hãy chạy script trong đúng folder Global model.")
+    if not IN_CSV.exists():
+        raise SystemExit(f"Không thấy {IN_CSV}. Hãy chạy select_candidates trước.")
 
     df = pd.read_csv(IN_CSV)
     df.columns = df.columns.str.strip()
 
-    # đoán tên cột
-    col_seq = pick_col(df, ["seq", "sequence", "Aptamer Sequence", "Seq_clean"])
+    col_seq = pick_col(df, ["seq", "sequence", "aptamer sequence", "seq_clean"])
     col_predy = pick_col(df, ["pred_y", "pred y", "pred"])
-    col_len = pick_col(df, ["len", "length"])
-    col_gc = pick_col(df, ["gc", "gc_content"])
-    col_mfe = pick_col(df, ["mfe"])
 
     if col_seq is None or col_predy is None:
         raise SystemExit(f"Thiếu cột seq/pred_y. Columns hiện có: {list(df.columns)}")
@@ -53,47 +48,38 @@ def main():
     df = df.dropna(subset=["seq", "pred_y"]).copy()
     df = df[df["seq"].str.len() > 0].copy()
 
-    # nếu có pred_Kd_nM thì giữ, không thì tự tính từ pred_y
+    # nếu chưa có pred_Kd_nM thì tính
     if "pred_Kd_nM" not in df.columns:
         df["pred_Kd_nM"] = 1e9 * (10 ** (-df["pred_y"]))
 
-    # lọc cơ bản nếu có sẵn cột len/gc/mfe
-    if col_len is not None:
-        df["len"] = pd.to_numeric(df[col_len], errors="coerce")
-    else:
+    # bổ sung len/gc nếu thiếu
+    if "len" not in df.columns:
         df["len"] = df["seq"].str.len()
-
-    if col_gc is not None:
-        df["gc"] = pd.to_numeric(df[col_gc], errors="coerce")
-    else:
+    if "gc" not in df.columns:
         df["gc"] = df["seq"].apply(lambda s: (s.count("G")+s.count("C"))/len(s))
 
-    if col_mfe is not None:
-        df["mfe"] = pd.to_numeric(df[col_mfe], errors="coerce")
-
-    # lọc gợi ý :
+    # lọc nhẹ
     df = df[(df["len"] >= 15) & (df["len"] <= 80)].copy()
     df = df[(df["gc"] >= 0.25) & (df["gc"] <= 0.75)].copy()
 
-    # ==== Diversity bằng clustering trên n-gram ====
-    X = TfidfVectorizer(analyzer="char", ngram_range=NGRAM).fit_transform(df["seq"].str.replace("U", "T", regex=False))
+    # diversity bằng clustering ngram
+    X = TfidfVectorizer(analyzer="char", ngram_range=NGRAM).fit_transform(
+        df["seq"].str.replace("U", "T", regex=False)
+    )
 
     k = min(K_DIVERSITY, len(df))
     if k < 2:
-        # ít quá thì cứ lấy top theo pred_y
         final = df.sort_values("pred_y", ascending=False).head(FINAL_N).copy()
     else:
         labels = KMeans(n_clusters=k, random_state=42, n_init=10).fit_predict(X)
         df["cluster"] = labels
 
-        # lấy top1 mỗi cluster theo pred_y
         reps = (
             df.sort_values("pred_y", ascending=False)
               .groupby("cluster", as_index=False)
               .head(1)
         )
 
-        # nếu chưa đủ FINAL_N thì bù tiếp theo pred_y (không trùng)
         if len(reps) < FINAL_N:
             remaining = df.sort_values("pred_y", ascending=False)
             remaining = remaining[~remaining["seq"].isin(reps["seq"])]
@@ -101,9 +87,9 @@ def main():
 
         final = reps.sort_values("pred_y", ascending=False).head(FINAL_N).copy()
 
+    OUT_CSV.parent.mkdir(parents=True, exist_ok=True)
     final.to_csv(OUT_CSV, index=False)
 
-    # xuất FASTA (đem đi dùng/đưa phụ lục báo cáo)
     with open(OUT_FASTA, "w", encoding="utf-8") as f:
         for i, r in enumerate(final.itertuples(index=False), 1):
             f.write(f">cand_{i}_predKd_nM={getattr(r,'pred_Kd_nM',np.nan)}\n")

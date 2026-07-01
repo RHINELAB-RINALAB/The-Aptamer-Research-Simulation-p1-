@@ -1,0 +1,15 @@
+APTAMER INFECTIOUS DISEASE REPORT
+==================================================
+
+Input aptamers: 15
+Top disease: Hepatitis B
+Top target: HBsAg
+
+Mutants generated: 111
+
+Best candidate:
+Sequence: GGUGGUGGCUAACGCUAGCGCAUCCGUACGAUGCGU
+pred_y: 0.1710
+pred_Kd_nM: 674549041.7349
+Disease: Hepatitis B
+Target: HBsAg
